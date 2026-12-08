@@ -2,6 +2,7 @@
 #include "sanctuary_overlay.h"
 
 #include <algorithm>
+#include <utility>
 #include <atomic>
 #include <cctype>
 #include <cfloat>
@@ -74,6 +75,12 @@ std::atomic<s64> notice_until{0}; // steady_clock milliseconds
 std::deque<std::pair<std::string, int>> notice_queue;
 bool dirty = false; // settings changed while open: saved on close
 int requested_tab = -1; // switch on the next frame (L1/R1, Q/E, menu opened)
+// Game invitations waiting for an answer (online play). While any wait, the menu's shortcut
+// asks the runtime for its invitation list (a choice list, made for the controller) first; the
+// next press opens the menu, the one after the list again. A new invitation starts over.
+std::mutex invite_mutex;
+std::vector<std::string> invite_senders;
+bool invite_requested = false, invite_list_last = false;
 // The game's text dialog (SetTextEntry), guarded by imgui_mutex.
 bool text_entry_active = false;
 std::string text_entry_prompt, text_entry_text;
@@ -952,6 +959,24 @@ void Notice() {
 
 } // namespace
 
+void SetInvitations(const std::vector<std::string>& senders) {
+    std::scoped_lock lock{invite_mutex};
+    for (const auto& sender : senders) {
+        if (std::find(invite_senders.begin(), invite_senders.end(), sender) == invite_senders.end()) {
+            invite_list_last = false; // a new one: the next press shows the list
+        }
+    }
+    invite_senders = senders;
+    if (senders.empty()) {
+        invite_requested = false;
+    }
+}
+
+bool TakeInvitationRequest() {
+    std::scoped_lock lock{invite_mutex};
+    return std::exchange(invite_requested, false);
+}
+
 void ShowNotice(const std::string& text, int milliseconds) {
     std::scoped_lock lock{notice_mutex};
     if (notice_until.load(std::memory_order_relaxed) > NowMs()) {
@@ -1122,6 +1147,20 @@ bool HandleChoiceEvent(const SDL_Event& event) {
     return true;
 }
 
+// Insert / R3+L2: the invitation list first while invitations wait (see invite_list_last).
+void MenuShortcut(bool is_open) {
+    if (!is_open) {
+        std::scoped_lock lock{invite_mutex};
+        if (!invite_senders.empty() && !invite_list_last && !choice_active) {
+            invite_requested = true;
+            invite_list_last = true;
+            return;
+        }
+        invite_list_last = false;
+    }
+    SetOpen(!is_open);
+}
+
 bool HandleEvent(const SDL_Event& event) {
     std::scoped_lock lock{imgui_mutex};
     if (!initialized) {
@@ -1152,7 +1191,11 @@ bool HandleEvent(const SDL_Event& event) {
         }
         if (down && !event.key.repeat &&
             (event.key.key == SDLK_INSERT || (is_open && event.key.key == SDLK_ESCAPE))) {
-            SetOpen(event.key.key == SDLK_INSERT ? !is_open : false);
+            if (event.key.key == SDLK_INSERT) {
+                MenuShortcut(is_open);
+            } else {
+                SetOpen(false);
+            }
             return true;
         }
         if (!is_open) {
@@ -1174,7 +1217,7 @@ bool HandleEvent(const SDL_Event& event) {
         if (button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
             r3_down = down;
             if (down && l2_down) {
-                SetOpen(!is_open);
+                MenuShortcut(is_open);
                 return true;
             }
         }
@@ -1191,7 +1234,7 @@ bool HandleEvent(const SDL_Event& event) {
             const bool down = event.gaxis.value > 16000;
             if (down && !l2_down && r3_down) {
                 l2_down = true;
-                SetOpen(!is_open);
+                MenuShortcut(is_open);
                 return true;
             }
             l2_down = down;

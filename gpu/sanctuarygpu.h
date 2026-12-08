@@ -29,10 +29,13 @@ void sanctuarygpu_dump_guest_writes(void *ucontext);
 int sanctuarygpu_text_input_begin(const char *initial_utf8, const char *prompt_utf8);
 int sanctuarygpu_text_input_poll(char *out_utf8, uint64_t size);
 /* A list for the player to choose from, drawn over the game (save list). images: a PNG path per
- * item drawn beside it (NULL array or entry: none). begin: 0 when no window exists.
- * poll: -1 while open, -2 cancelled, else the chosen index. */
+ * item drawn beside it (NULL array or entry: none). begin: 0 when no window exists, else this
+ * list's serial number. poll: -1 while open, -2 cancelled, else the chosen index. */
 int sanctuarygpu_choice_begin(const char *title, const char *const *items, const char *const *images, int count, int focus);
 int sanctuarygpu_choice_poll(void);
+/* The serial number of the list begun last: another than a caller's own means its list was
+ * replaced, and what poll says is not its answer. */
+int sanctuarygpu_choice_serial(void);
 /* After begin: only this gamepad (SDL joystick id) and the keyboard answer the list, and the
  * game's input is not held while it is open (a joining player chooses; the others play on).
  * 0: any input, the game held (the default of every begin). */
@@ -56,6 +59,12 @@ void sanctuarygpu_movie_picture(void);
 void sanctuarygpu_request_screenshot(void);
 /* A short message in the lower right corner for a few seconds (a trophy unlock). */
 void sanctuarygpu_notice(const char *utf8);
+/* Game invitations waiting for an answer (online play), by sender (count 0: none). While any
+ * wait, the menu's shortcut (Insert / R3+L2) asks for the invitation list instead of the menu,
+ * and the next press opens the menu. */
+void sanctuarygpu_invitations_set(const char *const *senders, int count);
+/* 1 once after the shortcut asked for the invitation list, else 0. */
+int sanctuarygpu_invitations_requested(void);
 /* Mouse movement in px that counts as one step of a stick prompt, set in the menu. */
 int sanctuarygpu_mouse_prompt_distance(void);
 /* The pause key (touchpad right) was pressed: it lets go of the mouse lock, or takes it back. */

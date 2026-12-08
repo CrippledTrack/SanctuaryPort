@@ -164,30 +164,63 @@ static ABI int32_t system_param(int32_t id,int32_t *value) {
 }
 /* System events. One ENTITLEMENT_UPDATE is sent once AppContent is up and add-ons are installed:
  * Diablo III 1.47 lists its add-ons (and so unlocks the Necromancer) only on that event, which a
- * PS4 sends when the licenses are loaded; 1.00 listed them at start on its own. */
+ * PS4 sends when the licenses are loaded; 1.00 listed them at start on its own. Others (an
+ * accepted game invitation, runtime_online.c) wait in a short queue behind it. */
 #define EVENT_ENTITLEMENT_UPDATE 0x10000003
+#define EVENT_SIZE 256 /* of the game's 8196-byte OrbisSystemServiceEvent, all that is written */
 static int entitlement_event_sent;
-static int pending_event(void) {
+static struct { int32_t type; uint8_t param[EVENT_SIZE-4]; size_t size; } queued_events[8];
+static int queued_count;
+int runtime_services_push_event(int32_t type, const void *param, size_t size) {
+    if (size>sizeof(queued_events[0].param)) return 0;
+    pthread_mutex_lock(&lock);
+    const int room=queued_count<(int)(sizeof(queued_events)/sizeof(queued_events[0]));
+    if (room) {
+        queued_events[queued_count].type=type; queued_events[queued_count].size=size;
+        if (size) memcpy(queued_events[queued_count].param,param,size);
+        ++queued_count;
+    }
+    pthread_mutex_unlock(&lock);
+    return room;
+}
+static int entitlement_pending(void) {
     pthread_mutex_lock(&lock);
     const int pending=!entitlement_event_sent;
     pthread_mutex_unlock(&lock);
-    return pending && runtime_content_addons_ready() ? EVENT_ENTITLEMENT_UPDATE : 0;
+    return pending && runtime_content_addons_ready();
 }
 static ABI int32_t system_status(unsigned char *status) {
     if (!status) return SYSTEM_PARAMETER;
     memset(status,0,12); /* no overlay, foreground, normal CPU mode */
-    const int32_t events=pending_event() ? 1 : 0;
+    const int entitlement=entitlement_pending();
+    pthread_mutex_lock(&lock);
+    const int32_t events=entitlement+queued_count;
+    pthread_mutex_unlock(&lock);
     memcpy(status,&events,4); /* event_num */
     return 0;
 }
 static ABI int32_t system_event(void *event) {
     if (!event) return SYSTEM_PARAMETER;
-    const int32_t type=pending_event();
-    if (!type) return SYSTEM_NO_EVENT;
-    pthread_mutex_lock(&lock); entitlement_event_sent=1; pthread_mutex_unlock(&lock);
-    memset(event,0,256);
-    memcpy(event,&type,4);
-    note("SystemService: entitlement update event sent (installed add-ons)");
+    if (entitlement_pending()) {
+        const int32_t type=EVENT_ENTITLEMENT_UPDATE;
+        pthread_mutex_lock(&lock); entitlement_event_sent=1; pthread_mutex_unlock(&lock);
+        memset(event,0,EVENT_SIZE);
+        memcpy(event,&type,4);
+        note("SystemService: entitlement update event sent (installed add-ons)");
+        return 0;
+    }
+    pthread_mutex_lock(&lock);
+    const int have=queued_count>0;
+    if (have) {
+        memset(event,0,EVENT_SIZE);
+        memcpy(event,&queued_events[0].type,4);
+        memcpy((uint8_t *)event+4,queued_events[0].param,queued_events[0].size);
+        memmove(queued_events,queued_events+1,sizeof(queued_events[0])*(size_t)--queued_count);
+    }
+    pthread_mutex_unlock(&lock);
+    if (!have) return SYSTEM_NO_EVENT;
+    int32_t type; memcpy(&type,event,4);
+    printf("SystemService: event 0x%08x sent\n",(unsigned)type);
     return 0;
 }
 static ABI int32_t hide_splash(void) { note("SystemService: splash screen hidden"); return 0; }

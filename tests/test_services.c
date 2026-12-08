@@ -204,9 +204,22 @@ int main(void) {
     unsigned char status[12]; int32_t sys_event[64]; int32_t pending;
     assert(system_status(status)==0 && (memcpy(&pending,status,4),pending)==0);
     assert(system_event(sys_event)==SYSTEM_NO_EVENT);
+    /* Queued events (an accepted invitation) wait behind it, in order, their parameter at +4. */
+    uint8_t invite[176]; memset(invite,0x5a,sizeof(invite));
+    assert(runtime_services_push_event(0x10000002,invite,sizeof(invite)));
+    assert(runtime_services_push_event(0x10000099,NULL,0));
+    assert(!runtime_services_push_event(0x10000002,invite,253)); /* past the 256 bytes written */
+    assert(system_status(status)==0 && (memcpy(&pending,status,4),pending)==2);
     addons_ready=2;
-    assert(system_status(status)==0 && (memcpy(&pending,status,4),pending)==1);
+    assert(system_status(status)==0 && (memcpy(&pending,status,4),pending)==3);
     assert(system_event(sys_event)==0 && sys_event[0]==0x10000003);
+    memset(sys_event,0xff,sizeof(sys_event));
+    assert(system_event(sys_event)==0 && sys_event[0]==0x10000002);
+    assert(!memcmp((uint8_t *)sys_event+4,invite,sizeof(invite)) && ((uint8_t *)sys_event)[4+sizeof(invite)]==0);
+    assert(system_event(sys_event)==0 && sys_event[0]==0x10000099 && sys_event[1]==0);
+    for (int i=0;i<8;++i) assert(runtime_services_push_event(1,NULL,0));
+    assert(!runtime_services_push_event(1,NULL,0));               /* eight at most */
+    for (int i=0;i<8;++i) assert(system_event(sys_event)==0);
     assert(system_status(status)==0 && (memcpy(&pending,status,4),pending)==0);
     assert(system_event(sys_event)==SYSTEM_NO_EVENT && system_event(NULL)==SYSTEM_PARAMETER);
 

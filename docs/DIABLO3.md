@@ -692,5 +692,12 @@ HTTP and resolver calls the game was traced making; sockets are `runtime_net.c`'
   moment, and gets that name's account. Only for servers among people who trust each other.
 - Signed in, the LAN mode's address limit does not apply: the server and other players may be anywhere.
   No host name is looked up except the server's, and UPnP stays refused.
-- No TLS, invitations or push events: a friend's new game shows after the next start.
+- Game invitations: the game's invite option lists the players on the server, and the one chosen
+  gets the invitation (`sceInvitationDialogOpenA`). The server pushes it to them: a notice says who
+  sent it, and the menu's shortcut (Insert / R3+L2) then asks Join or Decline (Circle / Esc: later;
+  the next press opens the menu). Join marks it used and hands the game `SESSION_INVITATION`, and
+  the game joins. Nothing takes the game's input before the player asks. Verified with two copies
+  on separate network namespaces of one machine; two copies on loopback addresses (`127.0.0.x`)
+  cannot reach each other's games through the server.
+- No TLS, and no other push events: a friend's new game shows after the next start.
 - Server ports: TCP 31313, 31315, 31316 and 3074; UDP 31317 and 31318.

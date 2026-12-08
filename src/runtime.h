@@ -54,6 +54,9 @@ uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *n
 uintptr_t runtime_kernel_resolve(const char *name);
 uintptr_t runtime_file_resolve(const char *name);
 uintptr_t runtime_services_resolve(const char *name);
+/* Queues a system event (type, then up to 252 bytes of parameter) for sceSystemServiceReceiveEvent.
+ * 0 when the queue is full or the parameter too large. */
+int runtime_services_push_event(int32_t type, const void *param, size_t size);
 uintptr_t runtime_net_resolve(const char *name);
 /* Online play on a private server (runtime_online.c, SANCTUARY_ONLINE=1); without it, or without a
  * sign-in, nothing here resolves and the offline answers stay. */

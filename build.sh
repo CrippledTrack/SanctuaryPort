@@ -130,6 +130,8 @@ if [[ ${1:-} == --test ]]; then
     out/rtc-filetime-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_services.c -o out/services-test
     out/services-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -I. -Isrc tests/test_online_invite.c -o out/online-invite-test
+    out/online-invite-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_net.c -o out/net-test
     out/net-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_profiles.c -o out/profiles-test

@@ -390,6 +390,18 @@ extern "C" void sanctuarygpu_request_screenshot(void) {
     VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::GameOnly);
 }
 
+extern "C" void sanctuarygpu_invitations_set(const char* const* senders, int count) {
+    std::vector<std::string> list;
+    for (int i = 0; senders && i < count; ++i) {
+        list.emplace_back(senders[i]);
+    }
+    SanctuaryOverlay::SetInvitations(list);
+}
+
+extern "C" int sanctuarygpu_invitations_requested(void) {
+    return SanctuaryOverlay::TakeInvitationRequest();
+}
+
 extern "C" void sanctuarygpu_notice(const char* utf8) {
     SanctuaryOverlay::ShowNotice(utf8, 5000);
 }
@@ -424,6 +436,8 @@ extern "C" int sanctuarygpu_text_input_begin(const char* initial, const char* pr
     return 1;
 }
 
+static std::atomic<int> choice_serial{0};
+
 extern "C" int sanctuarygpu_choice_begin(const char* title, const char* const* items, const char* const* images,
                                     int count, int focus) {
     if (!g_window || count <= 0) return 0;
@@ -436,7 +450,11 @@ extern "C" int sanctuarygpu_choice_begin(const char* title, const char* const* i
     }
     SanctuaryOverlay::BeginChoice(title ? title : "", std::vector<std::string>(items, items + count),
                              std::move(pictures), focus);
-    return 1;
+    return ++choice_serial;
+}
+
+extern "C" int sanctuarygpu_choice_serial(void) {
+    return choice_serial.load();
 }
 
 extern "C" int sanctuarygpu_choice_poll(void) {

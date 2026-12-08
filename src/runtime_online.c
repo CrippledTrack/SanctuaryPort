@@ -23,6 +23,8 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "session_image.h"
+#include "online_invite.h"
+#include "gpu/sanctuarygpu.h"
 #include <ctype.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -166,7 +168,7 @@ static int recv_all(SOCKET s, void *data, size_t size) {
 /* ---- The master's protocol: 15-byte header {kind, command, size, id}, then for replies a status
  * byte and, with a body, {length, protobuf}. All little-endian. ---- */
 enum { KIND_REQUEST, KIND_REPLY, KIND_NOTIFICATION, KIND_HELLO };
-enum { CMD_LOGIN=0, CMD_KEEPALIVE=13, CMD_GET_TOKEN=39 };
+enum { CMD_LOGIN=0, CMD_KEEPALIVE=13, CMD_NOTIFICATION=17, CMD_GET_TOKEN=39 };
 typedef struct { uint8_t data[512]; size_t size; } Buffer;
 static void pb_string(Buffer *b, int field, const char *text) {
     const size_t n=strlen(text);
@@ -270,9 +272,11 @@ static SOCKET sign_in(void) {
     printf("Online: signed in to %s as %s\n",server_name,player_name); fflush(stdout);
     return s;
 }
-/* Keeps the session: a request now and then, and a new sign-in after a lost connection. The
- * server's notifications (invitations) are read and dropped. */
+static void invite_received(const OnlineInvite *in);
+/* Keeps the session: a request now and then, and a new sign-in after a lost connection. Of the
+ * server's notifications, game invitations are kept; the rest are read and dropped. */
 static void *session_thread(void *arg) {
+    static uint8_t body[16384];
     SOCKET s=(SOCKET)(intptr_t)arg;
     uint64_t id=3;
     time_t last=time(NULL);
@@ -285,8 +289,13 @@ static void *session_thread(void *arg) {
         const int ready=wait_for(s,POLLIN,5000);
         int lost=ready<0;
         if (ready>0) {
-            uint8_t kind, body[256]; uint16_t command; size_t size;
+            uint8_t kind; uint16_t command; size_t size; OnlineInvite in;
             lost=read_packet(s,&kind,&command,body,sizeof(body),&size)!=0;
+            if (!lost && kind==KIND_NOTIFICATION && command==CMD_NOTIFICATION) {
+                const int got=size<sizeof(body) ? invite_parse(body,size,&in) : -1;
+                if (got>0) invite_received(&in);
+                else if (got<0) puts("Online: a notification from the server could not be read");
+            }
         }
         if (!lost && time(NULL)-last>=KEEPALIVE_SECONDS) { last=time(NULL); lost=send_packet(s,CMD_KEEPALIVE,id++,NULL)!=0; }
         if (lost) {
@@ -570,6 +579,311 @@ static ABI int32_t web_delete(int64_t id) {
     return r ? 0 : WEBAPI_REQUEST_NOT_FOUND;
 }
 
+/* ---- Game invitations ----
+ * Received: the master pushes each one (notification 17, read by session_thread). A notice says
+ * so, and the menu's shortcut brings up Join or Decline when the player is ready; Join marks it
+ * used and hands the game SESSION_INVITATION, as a PS4 does when an invitation is accepted from
+ * its system menu, and the game joins that session.
+ * Sent: sceInvitationDialogOpenA lists the players on the server, one is chosen, and the invitation
+ * is posted for the game's session. The server is only ever waited for on invite_thread. */
+#define DIALOG_NOT_INITIALIZED ((int32_t)0x80b80003)
+#define DIALOG_ALREADY_INITIALIZED ((int32_t)0x80b80004)
+#define DIALOG_NOT_FINISHED ((int32_t)0x80b80005)
+#define DIALOG_BUSY ((int32_t)0x80b80006)
+#define DIALOG_INVALID ((int32_t)0x80b8000b)
+#define DIALOG_NULL ((int32_t)0x80b8000d)
+enum { DIALOG_NONE, DIALOG_INITIALIZED, DIALOG_RUNNING, DIALOG_FINISHED };
+enum { RESULT_OK, RESULT_CANCELED };
+#define MAX_INVITES 8
+#define MAX_PLAYERS 64
+#define REPLACED (-3) /* another list took the overlay */
+static pthread_mutex_t invite_lock=PTHREAD_MUTEX_INITIALIZER;
+static OnlineInvite invites[MAX_INVITES]; static int invite_count;
+static struct {
+    int status, result, error;
+    void *callback;
+    int sending, showing; /* mode 1 waits for invite_thread to send; mode 2 for an answered invitation */
+    char session[INVITE_SESSION_SIZE+1], message[1025];
+    uint64_t to[16]; int to_count; /* addressType 1: the game's list; 0: one is chosen */
+} dialog;
+
+static int invites_changed; /* the menu's list is out of date */
+static void invite_received(const OnlineInvite *in) {
+    pthread_mutex_lock(&invite_lock);
+    int at=invite_count;
+    for (int i=0;i<invite_count;++i) if (!strcmp(invites[i].from,in->from)) at=i; /* a resend */
+    if (at==MAX_INVITES) { memmove(invites,invites+1,sizeof(invites[0])*(MAX_INVITES-1)); at=MAX_INVITES-1; }
+    if (at==invite_count) ++invite_count;
+    invites[at]=*in;
+    invites_changed=1;
+    pthread_mutex_unlock(&invite_lock);
+    printf("Online: game invitation from %s (session %s)\n",in->from,in->session); fflush(stdout);
+    char notice[96];
+    snprintf(notice,sizeof(notice),"Game invitation from %s\nPress Insert / R3+L2 to answer",in->from);
+    sanctuarygpu_notice(notice);
+}
+static void invite_forget(const char *id) {
+    for (int i=0;i<invite_count;++i)
+        if (!strcmp(invites[i].invitation,id)) {
+            memmove(invites+i,invites+i+1,sizeof(invites[0])*(size_t)(invite_count-i-1)); --invite_count;
+            invites_changed=1;
+            return;
+        }
+}
+static void dialog_finish(int result, int error) {
+    dialog.sending=dialog.showing=0;
+    if (dialog.status==DIALOG_RUNNING) { dialog.status=DIALOG_FINISHED; dialog.result=result; dialog.error=error; }
+}
+static void pause_ms(long ms) { struct timespec t={ms/1000,(ms%1000)*1000000L}; nanosleep(&t,NULL); }
+
+/* One WebAPI exchange of invite_thread's own: the HTTP status, or -1 without an answer. */
+static int invite_http(const char *method, const char *path, const char *type, const char *body, size_t size, Reply *reply) {
+    char token[65], headers[256];
+    if (!session(token,NULL)) return -1;
+    snprintf(headers,sizeof(headers),"Authorization: Bearer %s\r\n%s%s%s",token,
+             type ? "Content-Type: " : "",type ? type : "",type ? "\r\n" : "");
+    if (http_exchange(WEBAPI_PORT,method,path,headers,body,size,reply)) { free_reply(reply); return -1; }
+    return reply->status;
+}
+
+/* A list over the game, waited for here: the chosen index, -2 cancelled, REPLACED when another
+ * list took its place (or there is no window). Opened only while no other list is. */
+static int invite_choose(const char *title, const char *const *items, int count, int focus) {
+    const int before=sanctuarygpu_choice_serial();
+    if (before && sanctuarygpu_choice_poll()==-1) return REPLACED;
+    const int mine=sanctuarygpu_choice_begin(title,items,NULL,count,focus);
+    if (!mine) return REPLACED;
+    for (;;) {
+        pause_ms(50);
+        if (sanctuarygpu_choice_serial()!=mine) return REPLACED;
+        const int answer=sanctuarygpu_choice_poll();
+        if (answer!=-1) return answer;
+    }
+}
+
+/* Join (the server marks it used, then the game is told) or decline (the server forgets it).
+ * 1 when the game was told to join. */
+static int invite_reply(const OnlineInvite *in, int join) {
+    char path[128]; Reply reply={0};
+    snprintf(path,sizeof(path),"/v1/users/me/invitations/%s",in->invitation);
+    int joined=0;
+    if (join) {
+        static const char used[]="{\"usedFlag\":true}";
+        const int status=invite_http("PUT",path,"application/json",used,sizeof(used)-1,&reply);
+        uint8_t param[INVITE_EVENT_PARAM_SIZE];
+        invite_event_param(in,player_name,USER_ID,param);
+        joined=status>=200 && status<300 && runtime_services_push_event(INVITE_EVENT_TYPE,param,sizeof(param));
+        printf("Online: joining %s's game: %s (status %d)\n",in->from,joined ? "sent to the game" : "failed",status);
+        if (!joined) sanctuarygpu_notice("The invitation could not be accepted");
+    } else {
+        invite_http("DELETE",path,NULL,NULL,0,&reply);
+        printf("Online: declined %s's invitation\n",in->from);
+    }
+    free_reply(&reply);
+    fflush(stdout);
+    pthread_mutex_lock(&invite_lock);
+    invite_forget(in->invitation);
+    pthread_mutex_unlock(&invite_lock);
+    return joined;
+}
+
+/* Invitations wait, with a notice when one comes, until the player asks for them with the menu's
+ * shortcut (or the game opens its invitation screen, OpenA mode 2): then a list asks Join or
+ * Decline for each, the newest first. Circle / Esc leaves the rest for later. Nothing takes the
+ * game's input before the player asks. */
+static void invite_answer(void) {
+    static int asking;
+    pthread_mutex_lock(&invite_lock);
+    const int64_t now=(int64_t)time(NULL)*1000;
+    for (int i=invite_count-1;i>=0;--i)
+        if (invites[i].valid_until && invites[i].valid_until<now) invite_forget(invites[i].invitation);
+    if (invites_changed) {
+        const char *senders[MAX_INVITES];
+        for (int i=0;i<invite_count;++i) senders[i]=invites[i].from;
+        sanctuarygpu_invitations_set(senders,invite_count);
+        invites_changed=0;
+    }
+    if (dialog.showing && !invite_count) dialog_finish(RESULT_CANCELED,0);
+    OnlineInvite in; memset(&in,0,sizeof(in));
+    const int have=invite_count>0, showing=dialog.showing;
+    if (have) in=invites[invite_count-1];
+    pthread_mutex_unlock(&invite_lock);
+    if (sanctuarygpu_invitations_requested()) asking=1;
+    if (!have) { asking=0; return; }
+    if (!asking && !showing) return;
+    char title[64];
+    snprintf(title,sizeof(title),"Game invitation from %s",in.from);
+    static const char *const items[]={"Join","Decline"};
+    const int answer=invite_choose(title,items,2,0);
+    if (answer==REPLACED) { asking=0; return; } /* another list took over: asked for again */
+    int joined=0;
+    if (answer>=0) joined=invite_reply(&in,answer==0);
+    else { asking=0; printf("Online: %s's invitation left for later\n",in.from); }
+    if (joined) asking=0; /* the game is joining; the rest can wait */
+    pthread_mutex_lock(&invite_lock);
+    if (dialog.showing) dialog_finish(joined ? RESULT_OK : RESULT_CANCELED,0);
+    pthread_mutex_unlock(&invite_lock);
+}
+
+/* JSON text of `in`, quoted, into out (6 bytes a character at most, and 3). */
+static void json_quote(const char *in, char *out) {
+    *out++='"';
+    for (;*in;++in) {
+        const unsigned char c=(unsigned char)*in;
+        if (c=='"' || c=='\\') { *out++='\\'; *out++=(char)c; }
+        else if (c<0x20) out+=sprintf(out,"\\u%04x",c);
+        else *out++=(char)c;
+    }
+    *out++='"'; *out=0;
+}
+static void invite_send(void) {
+    pthread_mutex_lock(&invite_lock);
+    char room[INVITE_SESSION_SIZE+1]; memcpy(room,dialog.session,sizeof(room));
+    char *message=strdup(dialog.message);
+    uint64_t to[16]; int count=dialog.to_count; memcpy(to,dialog.to,sizeof(to));
+    pthread_mutex_unlock(&invite_lock);
+    char chosen[INVITE_NAME_SIZE+1]="";
+    int ok=0, cancelled=0;
+    Reply reply={0};
+    if (!count) {
+        const int status=invite_http("GET","/v1/users/me/friendList?limit=500",NULL,NULL,0,&reply);
+        static uint64_t accounts[MAX_PLAYERS]; static char names[MAX_PLAYERS][INVITE_NAME_SIZE+1];
+        const int n=status==200 ? invite_friends(reply.body,reply.body_size,accounts,names,MAX_PLAYERS) : -1;
+        free_reply(&reply);
+        if (n<=0) {
+            sanctuarygpu_notice(n ? "Players on the server could not be listed" : "Nobody else is on the server");
+            cancelled=!n;
+        } else {
+            const char *items[MAX_PLAYERS];
+            for (int i=0;i<n;++i) items[i]=names[i];
+            const int pick=invite_choose("Invite a player",items,n,0);
+            if (pick>=0) { to[0]=accounts[pick]; count=1; memcpy(chosen,names[pick],sizeof(chosen)); }
+            else cancelled=1;
+        }
+    }
+    char *body=count && message ? malloc(16*24+strlen(message)*6+512) : NULL;
+    if (body) {
+        static const char boundary[]="sanctuaryinvite";
+        char *p=body+sprintf(body,"--%s\r\nContent-Type: application/json; charset=utf-8\r\n"
+                             "Content-Description: invitation-request\r\n\r\n{\"to\":[",boundary);
+        for (int i=0;i<count;++i) p+=sprintf(p,"%s\"%llu\"",i ? "," : "",(unsigned long long)to[i]);
+        p+=sprintf(p,"]");
+        if (*message) { p+=sprintf(p,",\"message\":"); json_quote(message,p); p+=strlen(p); }
+        p+=sprintf(p,"}\r\n--%s--\r\n",boundary);
+        char path[128];
+        snprintf(path,sizeof(path),"/v1/sessions/%s/invitations",room);
+        const int status=invite_http("POST",path,"multipart/mixed; boundary=sanctuaryinvite",body,(size_t)(p-body),&reply);
+        ok=status>=200 && status<300;
+        printf("Online: invitation to %s for session %s: %s (status %d)\n",chosen[0] ? chosen : "the game's list",room,ok ? "sent" : "failed",status);
+        free_reply(&reply);
+        char notice[64];
+        if (ok) snprintf(notice,sizeof(notice),"Invitation sent%s%s",chosen[0] ? " to " : "",chosen);
+        else snprintf(notice,sizeof(notice),"The invitation could not be sent");
+        sanctuarygpu_notice(notice);
+        fflush(stdout);
+    }
+    free(body); free(message);
+    pthread_mutex_lock(&invite_lock);
+    if (dialog.sending) dialog_finish(ok ? RESULT_OK : RESULT_CANCELED,ok || cancelled ? 0 : HTTP_NETWORK);
+    pthread_mutex_unlock(&invite_lock);
+}
+static void *invite_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&invite_lock);
+        const int send=dialog.sending;
+        pthread_mutex_unlock(&invite_lock);
+        if (send) invite_send();
+        else invite_answer();
+        pause_ms(200);
+    }
+    return NULL;
+}
+
+static ABI int32_t invite_init(void) {
+    pthread_mutex_lock(&invite_lock);
+    const int32_t r=dialog.status ? DIALOG_ALREADY_INITIALIZED : 0;
+    if (!r) dialog.status=DIALOG_INITIALIZED;
+    pthread_mutex_unlock(&invite_lock);
+    return r;
+}
+static ABI int32_t invite_term(void) {
+    pthread_mutex_lock(&invite_lock);
+    const int32_t r=dialog.status ? 0 : DIALOG_NOT_INITIALIZED;
+    dialog_finish(RESULT_CANCELED,0); dialog.status=DIALOG_NONE;
+    pthread_mutex_unlock(&invite_lock);
+    return r;
+}
+static ABI int32_t invite_close(void) {
+    pthread_mutex_lock(&invite_lock);
+    const int32_t r=dialog.status ? 0 : DIALOG_NOT_INITIALIZED;
+    dialog_finish(RESULT_CANCELED,0);
+    pthread_mutex_unlock(&invite_lock);
+    return r;
+}
+static ABI int32_t invite_status(void) {
+    pthread_mutex_lock(&invite_lock);
+    const int32_t r=dialog.status;
+    pthread_mutex_unlock(&invite_lock);
+    return r;
+}
+/* OrbisInvitationDialogParam (0x90 bytes): size @48, mode @52, userId @56, callback @64, data @72.
+ * Mode 1's data (send): message @0, sessionId @8, addressType @16 (1: the accounts @24, count @32;
+ * 2: the player chooses). Mode 2 shows the invitations received. */
+static ABI int32_t invite_open(const uint8_t *p) {
+    if (!p) return DIALOG_NULL;
+    uint32_t size; int32_t mode, user; void *callback; const uint8_t *data;
+    memcpy(&size,p+48,4); memcpy(&mode,p+52,4); memcpy(&user,p+56,4); memcpy(&callback,p+64,8); memcpy(&data,p+72,8);
+    pthread_mutex_lock(&invite_lock);
+    int32_t r=0;
+    if (dialog.status==DIALOG_NONE) r=DIALOG_NOT_INITIALIZED;
+    else if (dialog.status==DIALOG_RUNNING) r=DIALOG_BUSY;
+    else if (size!=0x90 || (mode!=1 && mode!=2) || user!=USER_ID) r=DIALOG_INVALID;
+    else if (mode==1 && !data) r=DIALOG_NULL;
+    if (!r && mode==1) {
+        const char *message, *room; int32_t address_type; const uint64_t *accounts; uint32_t count;
+        memcpy(&message,data,8); memcpy(&room,data+8,8); memcpy(&address_type,data+16,4);
+        memcpy(&accounts,data+24,8); memcpy(&count,data+32,4);
+        const size_t room_n=room ? strnlen(room,INVITE_SESSION_SIZE+1) : 0;
+        const size_t message_n=message ? strnlen(message,sizeof(dialog.message)) : 0;
+        if (!room) r=DIALOG_NULL;
+        else if (!invite_id_ok(room,room_n,INVITE_SESSION_SIZE) || message_n>=sizeof(dialog.message)) r=DIALOG_INVALID;
+        else if (address_type==1 && (!accounts || !count || count>16)) r=DIALOG_INVALID;
+        else if (address_type!=1 && address_type!=2) r=DIALOG_INVALID;
+        for (uint32_t i=0;!r && address_type==1 && i<count;++i) if (!accounts[i]) r=DIALOG_INVALID;
+        if (!r) {
+            memcpy(dialog.session,room,room_n); dialog.session[room_n]=0;
+            memcpy(dialog.message,message ? message : "",message_n); dialog.message[message_n]=0;
+            dialog.to_count=address_type==1 ? (int)count : 0;
+            if (address_type==1) memcpy(dialog.to,accounts,count*8);
+            dialog.sending=1;
+        }
+        printf("Online: invitation dialog: send for session %s, address type %d, %u account(s): %s\n",
+               room && !r ? dialog.session : "-",address_type,(unsigned)count,r ? "refused" : "open");
+    } else if (!r) {
+        dialog.showing=invite_count>0;
+        printf("Online: invitation dialog: %d received invitation(s)\n",invite_count);
+    }
+    if (!r) {
+        dialog.status=DIALOG_RUNNING; dialog.callback=callback; dialog.result=RESULT_CANCELED; dialog.error=0;
+        if (!dialog.sending && !dialog.showing) dialog_finish(RESULT_CANCELED,0);
+    }
+    pthread_mutex_unlock(&invite_lock);
+    fflush(stdout);
+    return r;
+}
+/* OrbisInvitationDialogResult: callback @0, errorCode @8, result @12, sentUsers @16 (left alone). */
+static ABI int32_t invite_result(uint8_t *out) {
+    pthread_mutex_lock(&invite_lock);
+    int32_t r=0;
+    if (dialog.status==DIALOG_NONE) r=DIALOG_NOT_INITIALIZED;
+    else if (dialog.status!=DIALOG_FINISHED) r=DIALOG_NOT_FINISHED;
+    else if (!out) r=DIALOG_NULL;
+    else { memcpy(out,&dialog.callback,8); memcpy(out+8,&dialog.error,4); memcpy(out+12,&dialog.result,4); }
+    pthread_mutex_unlock(&invite_lock);
+    return r;
+}
+
 /* ---- Http: only the Demonware title-auth POST goes anywhere ---- */
 static int suffix(const char *text, const char *end) { const size_t a=strlen(text), b=strlen(end); return a>=b && !strcmp(text+a-b,end); }
 static ABI int32_t http_create(int32_t connection, const char *method, const char *url, uint64_t length) {
@@ -763,6 +1077,7 @@ void runtime_online_configure(const char *game_serial, const char *user) {
     pthread_t thread;
     if (pthread_create(&thread,NULL,session_thread,(void *)(intptr_t)s)) { closesocket(s); return; }
     pthread_detach(thread);
+    if (!pthread_create(&thread,NULL,invite_thread,NULL)) pthread_detach(thread);
     signed_in_once=1;
     session_picture(user);
 }
@@ -784,6 +1099,10 @@ static const RuntimeExport exports[]={
     {"sceHttpGetAllResponseHeaders",http_all_headers}, {"sceHttpParseResponseHeader",http_parse_header},
     {"sceHttpDeleteRequest",http_delete},
     {"sceNetResolverStartNtoa",resolve_name},
+    {"sceInvitationDialogInitialize",invite_init}, {"sceInvitationDialogTerminate",invite_term},
+    {"sceInvitationDialogOpenA",invite_open}, {"sceInvitationDialogClose",invite_close},
+    {"sceInvitationDialogUpdateStatus",invite_status}, {"sceInvitationDialogGetStatus",invite_status},
+    {"sceInvitationDialogGetResultA",invite_result},
 };
 uintptr_t runtime_online_resolve(const char *name) {
     return signed_in_once ? RUNTIME_LOOKUP(exports,name) : 0;

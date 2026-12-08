@@ -39,6 +39,12 @@ bool Visible();
 /// Any thread: a short message in the lower right corner (a saved screenshot).
 void ShowNotice(const std::string& text, int milliseconds = 3000);
 
+/// Game invitations waiting for an answer (online play), by sender. While any wait, the menu's
+/// shortcut (Insert / R3+L2) asks for the invitation list first, the menu on the next press.
+void SetInvitations(const std::vector<std::string>& senders);
+/// True once after the shortcut asked for the invitation list.
+bool TakeInvitationRequest();
+
 /// Present thread: draws into `view` (layout ColorAttachmentOptimal).
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent);
 
